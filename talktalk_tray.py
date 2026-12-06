@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import sys
@@ -70,7 +71,13 @@ def format_speed_label(speed: float) -> str:
 def start_hotkey_listener(hotkey_name: str, on_toggle) -> keyboard.Listener:
     """Start a global listener for the named hotkey and return it."""
     if hotkey_name == HOTKEY_CTRL_SHIFT_SPACE:
-        listener = keyboard.GlobalHotKeys({"<ctrl>+<shift>+<space>": on_toggle})
+        listener = keyboard.GlobalHotKeys(
+            {
+                "<ctrl>+<shift>+<space>": (
+                    lambda: threading.Thread(target=on_toggle, daemon=True).start()
+                )
+            }
+        )
         listener.start()
         return listener
 
@@ -85,7 +92,8 @@ def start_hotkey_listener(hotkey_name: str, on_toggle) -> keyboard.Listener:
         if message in (WM_KEYDOWN, WM_SYSKEYDOWN):
             if not held_keys:  # ignore auto-repeat while the key stays down
                 held_keys.add(VK_NUMPAD0)
-                on_toggle()
+                # Dispatch off the WH_KEYBOARD_LL hook thread so Windows never unhooks it
+                threading.Thread(target=on_toggle, daemon=True).start()
         else:
             held_keys.clear()
         listener_holder[0].suppress_event()
@@ -108,9 +116,38 @@ def build_icon_image() -> Image.Image:
     return image
 
 
+MAX_LOG_BYTES = 512 * 1024
+SINGLETON_MUTEX_NAME = "Local\\TalkTalkTraySingletonMutex"
+ERROR_ALREADY_EXISTS = 183
+
+
+def acquire_single_instance_mutex() -> int | None:
+    """Acquire a per-session Windows mutex; return None if another instance owns it."""
+    if sys.platform != "win32":
+        return 1
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    handle = kernel32.CreateMutexW(None, False, SINGLETON_MUTEX_NAME)
+    if not handle:
+        return None
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return None
+    return int(handle)
+
+
 def redirect_output_to_log() -> None:
     """Windowed exes have no console, so send print/errors to a log file."""
     os.makedirs(APP_DIR, exist_ok=True)
+    try:
+        if os.path.isfile(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
+            os.replace(LOG_PATH, f"{LOG_PATH}.old")
+    except OSError:
+        pass
     log_file = open(LOG_PATH, "a", buffering=1, encoding="utf-8")
     sys.stdout = log_file
     sys.stderr = log_file
@@ -142,27 +179,40 @@ def set_autostart(enabled: bool) -> None:
 
 def main() -> None:
     redirect_output_to_log()
+    mutex_handle = acquire_single_instance_mutex()
+    if mutex_handle is None:
+        print("[Startup] TalkTalk is already running; exiting duplicate instance.")
+        return
+
     print(f"\n--- TalkTalk started {time.strftime('%Y-%m-%d %H:%M:%S')} ---")
 
     engine = KokoroTTSEngine(speed=load_saved_speed(), model_dir=MODEL_DIR)
     player = StreamingTTSPlayer(engine)
     key_controller = keyboard.Controller()
+    toggle_lock = threading.Lock()
 
-    def read_worker() -> None:
+    def read_worker(session_event: threading.Event) -> None:
         try:
-            text = copy_selection_to_clipboard(key_controller)
+            text = copy_selection_to_clipboard(key_controller, cancel_event=session_event)
         except Exception as exc:
-            print(f"[Clipboard] Failed: {exc}")
+            player.end_read_session(session_event)
+            if not session_event.is_set():
+                print(f"[Clipboard] Failed: {exc}")
+            return
+        if session_event.is_set():
+            player.end_read_session(session_event)
             return
         print(f"[Hotkey] Read {len(text)} chars")
-        player.speak(text)
+        player.speak(text, session_event=session_event)
 
     def on_toggle() -> None:
-        if player.is_playing:
-            print("[Hotkey] Stop")
-            player.stop()
-        else:
-            threading.Thread(target=read_worker, daemon=True).start()
+        with toggle_lock:
+            if player.is_playing:
+                print("[Hotkey] Stop")
+                player.stop()
+            else:
+                session_event = player.begin_read_session()
+                threading.Thread(target=read_worker, args=(session_event,), daemon=True).start()
 
     # Shell state: the active hotkey name and its listener (swapped from the tray menu)
     active_hotkey = {"name": load_saved_hotkey(), "listener": None}

@@ -1,10 +1,22 @@
-"""Unit tests for text_chunker."""
+"""Unit tests for text_chunker and audio_player."""
 
 from __future__ import annotations
 
+import threading
 import unittest
 
+import numpy as np
+
+from audio_player import StreamingTTSPlayer, build_wakeup_buffer
 from text_chunker import chunk_text_for_tts, normalize_clipboard_text
+
+
+class _DummyEngine:
+    sample_rate = 24000
+
+    def stream_chunks(self, text_chunks: list[str], cancel_event: threading.Event):
+        if False:
+            yield np.zeros(1, dtype=np.float32)
 
 
 class TestTextChunker(unittest.TestCase):
@@ -27,6 +39,45 @@ class TestTextChunker(unittest.TestCase):
         chunks = chunk_text_for_tts(text, first_chunk_max_chars=120, max_chunk_chars=320)
         self.assertEqual(chunks[0], "First sentence.")
         self.assertEqual(chunks[1], "Second short one. Third short one.")
+
+    def test_preserves_abbreviations_and_initials(self) -> None:
+        text = "Dr. Smith arrived. He waved."
+        chunks = chunk_text_for_tts(text, first_chunk_max_chars=120, max_chunk_chars=320)
+        self.assertEqual(chunks, ["Dr. Smith arrived.", "He waved."])
+
+    def test_preserves_numbered_list_items(self) -> None:
+        text = "1. First item. 2. Second item."
+        chunks = chunk_text_for_tts(text, first_chunk_max_chars=120, max_chunk_chars=320)
+        self.assertEqual(chunks, ["1. First item.", "2. Second item."])
+
+    def test_filters_unspeakable_markdown_lines(self) -> None:
+        self.assertEqual(chunk_text_for_tts("---"), [])
+        self.assertEqual(
+            chunk_text_for_tts("---\nHello world.\n***"),
+            ["Hello world."],
+        )
+
+
+class TestAudioPlayerHelpers(unittest.TestCase):
+    def test_wakeup_buffer_shape_and_fade(self) -> None:
+        buf = build_wakeup_buffer(24000)
+        self.assertEqual(buf.ndim, 2)
+        self.assertEqual(buf.shape[1], 1)
+        self.assertLess(abs(float(buf[0, 0])), 1e-7)
+        self.assertLess(abs(float(buf[-1, 0])), 1e-7)
+        peak = float(np.max(np.abs(buf)))
+        self.assertLessEqual(peak, 1.1e-4)
+        self.assertGreater(peak, 5e-5)
+
+    def test_session_cancellation(self) -> None:
+        player = StreamingTTSPlayer(_DummyEngine())
+        self.assertFalse(player.is_playing)
+        session_event = player.begin_read_session()
+        self.assertTrue(player.is_playing)
+        self.assertFalse(session_event.is_set())
+        player.stop()
+        self.assertTrue(session_event.is_set())
+        self.assertFalse(player.is_playing)
 
 
 if __name__ == "__main__":

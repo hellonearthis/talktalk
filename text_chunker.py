@@ -5,8 +5,62 @@ from __future__ import annotations
 import re
 
 _WHITESPACE_RE = re.compile(r"\s+")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
-_CLAUSE_SPLIT_RE = re.compile(r"(?<=[,;:\u2014-])\s+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<=[,;:\u2014])|(?<=\s-))\s+")
+_CLOSING_PUNCT = "\"'”’)]"
+_ABBREVIATIONS = frozenset({
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs",
+    "etc", "e.g", "i.e", "fig", "no", "vol", "inc", "ltd", "co",
+})
+
+
+def has_speakable_content(text: str) -> bool:
+    """Return True if the text contains at least one alphanumeric character."""
+    return any(ch.isalnum() for ch in text)
+
+
+def _should_keep_period_with_next(word: str, is_first_word_in_sentence: bool) -> bool:
+    """Return True when a trailing period is an abbreviation, initial, or list number."""
+    core = word.rstrip(_CLOSING_PUNCT)
+    if not core.endswith("."):
+        return False
+    token = core.rstrip(".").lstrip("\"'“‘([")
+    if not token:
+        return False
+    if token.lower() in _ABBREVIATIONS:
+        return True
+    if len(token) == 1 and token.isupper():
+        return True
+    if is_first_word_in_sentence and token.isdigit():
+        return True
+    return False
+
+
+def _split_sentences(cleaned: str) -> list[str]:
+    """Split normalized text into sentences without breaking abbreviations or list numbers."""
+    sentences: list[str] = []
+    for line in cleaned.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        current_words: list[str] = []
+        for word in line.split(" "):
+            if not word:
+                continue
+            current_words.append(word)
+            core = word.rstrip(_CLOSING_PUNCT)
+            if not core:
+                continue
+            last_char = core[-1]
+            if last_char in ("!", "?"):
+                sentences.append(" ".join(current_words))
+                current_words = []
+            elif last_char == ".":
+                if not _should_keep_period_with_next(word, len(current_words) == 1):
+                    sentences.append(" ".join(current_words))
+                    current_words = []
+        if current_words:
+            sentences.append(" ".join(current_words))
+    return sentences
 
 
 def normalize_clipboard_text(raw_text: str) -> str:
@@ -75,15 +129,18 @@ def chunk_text_for_tts(
         return []
 
     raw_sentences = [
-        s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()
+        s for s in _split_sentences(cleaned) if has_speakable_content(s)
     ]
     if not raw_sentences:
         return []
 
     chunks: list[str] = []
-    for index, sentence in enumerate(raw_sentences):
-        limit = first_chunk_max_chars if index == 0 else max_chunk_chars
-        split_parts = _split_long_segment(sentence, limit)
+    for sentence in raw_sentences:
+        limit = first_chunk_max_chars if not chunks else max_chunk_chars
+        split_parts = [
+            part for part in _split_long_segment(sentence, limit)
+            if has_speakable_content(part)
+        ]
         for part in split_parts:
             if (
                 chunks

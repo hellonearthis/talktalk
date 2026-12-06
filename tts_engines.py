@@ -49,6 +49,16 @@ def _ensure_kokoro_files(model_dir: str = KOKORO_MODEL_DIR) -> tuple[str, str]:
     return model_path, voices_path
 
 
+def _trailing_pause_seconds(segment: str, is_last: bool) -> float:
+    """Return inter-chunk silence duration to restore pauses trimmed by Kokoro."""
+    if is_last:
+        return 0.0
+    stripped = segment.strip().rstrip("\"'”’)]")
+    if stripped.endswith((".", "!", "?")):
+        return 0.22
+    return 0.10
+
+
 class KokoroTTSEngine:
     """Fast CPU Kokoro ONNX backend."""
 
@@ -75,19 +85,29 @@ class KokoroTTSEngine:
         text_chunks: list[str],
         cancel_event: threading.Event,
     ) -> Iterator[np.ndarray]:
-        for segment in text_chunks:
+        total = len(text_chunks)
+        for idx, segment in enumerate(text_chunks):
             if cancel_event.is_set():
                 return
-            samples, sr = self._kokoro.create(
-                segment,
-                voice=self._voice,
-                speed=self.speed,
-                lang=self._lang,
-            )
+            try:
+                samples, sr = self._kokoro.create(
+                    segment,
+                    voice=self._voice,
+                    speed=self.speed,
+                    lang=self._lang,
+                )
+            except ValueError as exc:
+                print(f"[TTS] Skipping segment with no phonemes: {exc}")
+                continue
             self.sample_rate = sr
             if cancel_event.is_set():
                 return
-            yield np.asarray(samples, dtype=np.float32)
+            audio = np.asarray(samples, dtype=np.float32).ravel()
+            pause_s = _trailing_pause_seconds(segment, is_last=(idx == total - 1))
+            if pause_s > 0.0:
+                silence = np.zeros(int(sr * pause_s), dtype=np.float32)
+                audio = np.concatenate([audio, silence])
+            yield audio
 
 
 class BabelVoxTTSEngine:
