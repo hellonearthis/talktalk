@@ -57,6 +57,20 @@ class TestTextChunker(unittest.TestCase):
             ["Hello world."],
         )
 
+    def test_strips_markdown_asterisks(self) -> None:
+        text = (
+            "Your sources don't cover **cutting or pruning**.\n"
+            "* **Disabling layers:** This skips *updating* them."
+        )
+        chunks = chunk_text_for_tts(text, first_chunk_max_chars=120, max_chunk_chars=320)
+        self.assertEqual(
+            chunks,
+            [
+                "Your sources don't cover cutting or pruning.",
+                "Disabling layers: This skips updating them.",
+            ],
+        )
+
 
 class TestAudioPlayerHelpers(unittest.TestCase):
     def test_wakeup_buffer_shape_and_fade(self) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_ASTERISK_RE = re.compile(r"\*+")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:(?<=[,;:\u2014])|(?<=\s-))\s+")
 _CLOSING_PUNCT = "\"'”’)]"
 _ABBREVIATIONS = frozenset({
@@ -64,12 +65,12 @@ def _split_sentences(cleaned: str) -> list[str]:
 
 
 def normalize_clipboard_text(raw_text: str) -> str:
-    """Collapse excessive whitespace and strip surrounding blanks."""
+    """Strip asterisks, collapse excessive whitespace, and strip surrounding blanks."""
     if not raw_text:
         return ""
     # Preserve paragraph breaks as single newlines before sentence splitting
     lines = [
-        _WHITESPACE_RE.sub(" ", line).strip()
+        _WHITESPACE_RE.sub(" ", _ASTERISK_RE.sub("", line)).strip()
         for line in raw_text.splitlines()
     ]
     return "\n".join(line for line in lines if line)
